@@ -66,3 +66,86 @@ func TestRepositoryOpen(t *testing.T) {
 		assert.Equal(t, repo.forkRepoPath, strings.TrimSpace(remote))
 	})
 }
+
+// TestRepositoryAlternates tests git alternates functionality
+func TestRepositoryAlternates(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("with_alternates_default", func(t *testing.T) {
+		tempDir := t.TempDir()
+		configDir := t.TempDir()
+
+		// Initialize a git repo
+		_, err := RunGitCommand(ctx, tempDir, "init")
+		require.NoError(t, err)
+
+		// Set git config
+		_, err = RunGitCommand(ctx, tempDir, "config", "user.email", "test@example.com")
+		require.NoError(t, err)
+		_, err = RunGitCommand(ctx, tempDir, "config", "user.name", "Test User")
+		require.NoError(t, err)
+
+		// Make initial commit
+		testFile := filepath.Join(tempDir, "README.md")
+		err = os.WriteFile(testFile, []byte("# Test"), 0644)
+		require.NoError(t, err)
+
+		_, err = RunGitCommand(ctx, tempDir, "add", ".")
+		require.NoError(t, err)
+		_, err = RunGitCommand(ctx, tempDir, "commit", "-m", "Initial commit")
+		require.NoError(t, err)
+
+		// Open repository with alternates enabled by default (no env var set)
+		repo, err := OpenWithBasePath(ctx, tempDir, configDir)
+		require.NoError(t, err)
+		assert.True(t, repo.useAlternates)
+
+		// Verify alternates file exists
+		alternatesPath := filepath.Join(repo.forkRepoPath, "objects", "info", "alternates")
+		alternatesContent, err := os.ReadFile(alternatesPath)
+		require.NoError(t, err)
+
+		// Verify it points to the user repo's objects
+		expectedObjectsPath := filepath.Join(tempDir, ".git", "objects")
+		assert.Contains(t, string(alternatesContent), expectedObjectsPath)
+	})
+
+	t.Run("without_alternates_via_env", func(t *testing.T) {
+		// Disable alternates via environment variable
+		t.Setenv("CONTAINER_USE_ALTERNATES", "false")
+
+		tempDir := t.TempDir()
+		configDir := t.TempDir()
+
+		// Initialize a git repo
+		_, err := RunGitCommand(ctx, tempDir, "init")
+		require.NoError(t, err)
+
+		// Set git config
+		_, err = RunGitCommand(ctx, tempDir, "config", "user.email", "test@example.com")
+		require.NoError(t, err)
+		_, err = RunGitCommand(ctx, tempDir, "config", "user.name", "Test User")
+		require.NoError(t, err)
+
+		// Make initial commit
+		testFile := filepath.Join(tempDir, "README.md")
+		err = os.WriteFile(testFile, []byte("# Test"), 0644)
+		require.NoError(t, err)
+
+		_, err = RunGitCommand(ctx, tempDir, "add", ".")
+		require.NoError(t, err)
+		_, err = RunGitCommand(ctx, tempDir, "commit", "-m", "Initial commit")
+		require.NoError(t, err)
+
+		// Open repository with alternates disabled via env var
+		repo, err := OpenWithBasePath(ctx, tempDir, configDir)
+		require.NoError(t, err)
+		assert.False(t, repo.useAlternates)
+
+		// Verify alternates file does NOT exist
+		alternatesPath := filepath.Join(repo.forkRepoPath, "objects", "info", "alternates")
+		_, err = os.ReadFile(alternatesPath)
+		assert.Error(t, err) // Should not exist
+		assert.True(t, os.IsNotExist(err))
+	})
+}
