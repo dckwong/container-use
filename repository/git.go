@@ -139,12 +139,23 @@ func (r *Repository) initializeWorktree(ctx context.Context, id, gitRef string) 
 		}
 		resolvedRef = strings.TrimSpace(resolvedRef)
 
-		_, err = RunGitCommand(ctx, r.userRepoPath, "push", containerUseRemote, fmt.Sprintf("%s:refs/heads/%s", resolvedRef, id))
-		if err != nil {
-			// Retry once on failure
+		if r.useAlternates {
+			// With alternates, fork repo can access all objects from user repo
+			// Skip the expensive push and directly create the branch ref
+			slog.Info("Creating branch ref with alternates", "branch", id, "commit", resolvedRef)
+			_, err = RunGitCommand(ctx, r.forkRepoPath, "update-ref", fmt.Sprintf("refs/heads/%s", id), resolvedRef)
+			if err != nil {
+				return fmt.Errorf("failed to create branch ref: %w", err)
+			}
+		} else {
+			// Without alternates, push objects from user repo to fork repo
 			_, err = RunGitCommand(ctx, r.userRepoPath, "push", containerUseRemote, fmt.Sprintf("%s:refs/heads/%s", resolvedRef, id))
 			if err != nil {
-				return err
+				// Retry once on failure
+				_, err = RunGitCommand(ctx, r.userRepoPath, "push", containerUseRemote, fmt.Sprintf("%s:refs/heads/%s", resolvedRef, id))
+				if err != nil {
+					return err
+				}
 			}
 		}
 
