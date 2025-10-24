@@ -142,23 +142,30 @@ func OpenWithBasePath(ctx context.Context, repo string, basePath string) (*Repos
 
 func (r *Repository) ensureFork(ctx context.Context) error {
 	return r.lockManager.WithLock(ctx, LockTypeForkRepo, func() error {
+		// Check if fork repo exists
+		forkExists := false
 		if _, err := os.Stat(r.forkRepoPath); err == nil {
-			return nil
+			forkExists = true
 		} else if !os.IsNotExist(err) {
 			return err
 		}
 
-		slog.Info("Initializing local remote", "user-repo", r.userRepoPath, "fork-repo", r.forkRepoPath, "use-alternates", r.useAlternates)
-		if err := os.MkdirAll(r.forkRepoPath, 0755); err != nil {
-			return err
-		}
-		_, err := RunGitCommand(ctx, r.forkRepoPath, "init", "--bare", "--template=")
-		if err != nil {
-			os.RemoveAll(r.forkRepoPath)
-			return err
+		// Create fork repo if it doesn't exist
+		if !forkExists {
+			slog.Info("Initializing local remote", "user-repo", r.userRepoPath, "fork-repo", r.forkRepoPath, "use-alternates", r.useAlternates)
+			if err := os.MkdirAll(r.forkRepoPath, 0755); err != nil {
+				return err
+			}
+			_, err := RunGitCommand(ctx, r.forkRepoPath, "init", "--bare", "--template=")
+			if err != nil {
+				os.RemoveAll(r.forkRepoPath)
+				return err
+			}
 		}
 
-		// Set up alternates if enabled
+		// Always ensure alternates are set up if enabled
+		// This handles the case where fork repo was created without alternates,
+		// but alternates are now enabled via environment variable
 		if r.useAlternates {
 			if err := r.setupAlternates(); err != nil {
 				slog.Warn("Failed to set up alternates, continuing without them", "error", err)
@@ -174,22 +181,26 @@ func (r *Repository) ensureFork(ctx context.Context) error {
 // allowing it to reference objects from the user repository without copying them.
 // This significantly speeds up operations on large repositories.
 func (r *Repository) setupAlternates() error {
-	// Determine the path to the user repo's objects directory
-	userObjectsPath := filepath.Join(r.userRepoPath, ".git", "objects")
-
-	// Check if it's a worktree (objects might be elsewhere)
-	gitDirPath := filepath.Join(r.userRepoPath, ".git")
-	if info, err := os.Stat(gitDirPath); err == nil && !info.IsDir() {
-		// It's a file, likely a worktree - read the actual git dir location
-		gitDirContent, err := os.ReadFile(gitDirPath)
-		if err == nil {
-			gitDirStr := strings.TrimSpace(string(gitDirContent))
-			if strings.HasPrefix(gitDirStr, "gitdir: ") {
-				actualGitDir := strings.TrimPrefix(gitDirStr, "gitdir: ")
-				userObjectsPath = filepath.Join(actualGitDir, "objects")
-			}
-		}
+	// Early exit if alternates file already exists
+	alternatesPath := filepath.Join(r.forkRepoPath, "objects", "info", "alternates")
+	if _, err := os.Stat(alternatesPath); err == nil {
+		// Alternates file already exists, nothing to do
+		return nil
 	}
+
+	// Use git to find the common git directory (handles worktrees correctly)
+	gitCommonDir, err := RunGitCommand(context.Background(), r.userRepoPath, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return fmt.Errorf("failed to get git common directory: %w", err)
+	}
+	gitCommonDir = strings.TrimSpace(gitCommonDir)
+
+	// Handle relative paths from git rev-parse
+	if !filepath.IsAbs(gitCommonDir) {
+		gitCommonDir = filepath.Join(r.userRepoPath, gitCommonDir)
+	}
+
+	userObjectsPath := filepath.Join(gitCommonDir, "objects")
 
 	// Verify the objects directory exists
 	if _, err := os.Stat(userObjectsPath); err != nil {
@@ -197,7 +208,6 @@ func (r *Repository) setupAlternates() error {
 	}
 
 	// Create the alternates file in the fork repo
-	alternatesPath := filepath.Join(r.forkRepoPath, "objects", "info", "alternates")
 	if err := os.MkdirAll(filepath.Dir(alternatesPath), 0755); err != nil {
 		return fmt.Errorf("failed to create alternates directory: %w", err)
 	}
