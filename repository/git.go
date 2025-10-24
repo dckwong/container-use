@@ -142,6 +142,7 @@ func (r *Repository) initializeWorktree(ctx context.Context, id, gitRef string) 
 		if r.useAlternates {
 			// With alternates, fork repo can access all objects from user repo
 			// Skip the expensive push and directly create the branch ref
+			// Dagger will mount both fork repo and user objects so alternates work
 			slog.Info("Creating branch ref with alternates", "branch", id, "commit", resolvedRef)
 			_, err = RunGitCommand(ctx, r.forkRepoPath, "update-ref", fmt.Sprintf("refs/heads/%s", id), resolvedRef)
 			if err != nil {

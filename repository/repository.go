@@ -177,6 +177,40 @@ func (r *Repository) ensureFork(ctx context.Context) error {
 	})
 }
 
+// getDaggerForkRepoMountPath returns the path where the fork repo should be mounted in Dagger
+func (r *Repository) getDaggerForkRepoMountPath() string {
+	return "repo"
+}
+
+// getDaggerUserObjectsMountPath returns the path where user objects should be mounted in Dagger
+func (r *Repository) getDaggerUserObjectsMountPath() string {
+	return "alt-objects"
+}
+
+// getDaggerAlternatesRelativePath returns the relative path from fork repo's alternates file
+// to the user objects mount point in Dagger
+func (r *Repository) getDaggerAlternatesRelativePath() string {
+	// From repo/objects/info/alternates to alt-objects
+	return "../../../alt-objects"
+}
+
+// getUserObjectsPath returns the path to the user repo's objects directory
+func (r *Repository) getUserObjectsPath(ctx context.Context) (string, error) {
+	// Use git to find the common git directory (handles worktrees correctly)
+	gitCommonDir, err := RunGitCommand(ctx, r.userRepoPath, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return "", fmt.Errorf("failed to get git common directory: %w", err)
+	}
+	gitCommonDir = strings.TrimSpace(gitCommonDir)
+
+	// Handle relative paths from git rev-parse
+	if !filepath.IsAbs(gitCommonDir) {
+		gitCommonDir = filepath.Join(r.userRepoPath, gitCommonDir)
+	}
+
+	return filepath.Join(gitCommonDir, "objects"), nil
+}
+
 // setupAlternates configures the fork repository to use git alternates,
 // allowing it to reference objects from the user repository without copying them.
 // This significantly speeds up operations on large repositories.
@@ -284,16 +318,47 @@ func (r *Repository) Create(ctx context.Context, dag *dagger.Client, description
 
 	var baseSourceDir *dagger.Directory
 	err = r.lockManager.WithRLock(ctx, LockTypeForkRepo, func() error {
-		var err error
-		baseSourceDir, err = dag.
-			Host().
-			Directory(r.forkRepoPath, dagger.HostDirectoryOpts{NoCache: true}). // bust cache for each Create call
-			AsGit().
-			Ref(worktreeHead).
-			Tree(dagger.GitRefTreeOpts{DiscardGitDir: true}).
-			Sync(ctx) // don't bust cache when loading from state
+		if r.useAlternates {
+			// Get user objects path
+			userObjectsPath, err := r.getUserObjectsPath(ctx)
+			if err != nil {
+				return fmt.Errorf("failed to get user objects path: %w", err)
+			}
 
-		return err
+			// Create a synthetic directory structure with both fork repo and user objects
+			// mounted so git can follow alternates within Dagger/buildkit
+			forkMount := r.getDaggerForkRepoMountPath()
+			userObjectsMount := r.getDaggerUserObjectsMountPath()
+			alternatesRelPath := r.getDaggerAlternatesRelativePath()
+
+			var err2 error
+			baseSourceDir, err2 = dag.
+				Directory().
+				// Mount fork repo
+				WithDirectory(forkMount, dag.Host().Directory(r.forkRepoPath, dagger.HostDirectoryOpts{NoCache: true})).
+				// Mount user objects at relative location
+				WithDirectory(userObjectsMount, dag.Host().Directory(userObjectsPath)).
+				// Replace alternates file to use relative path for Dagger
+				WithNewFile(forkMount+"/objects/info/alternates", alternatesRelPath+"\n").
+				// Navigate to fork repo and load as git
+				Directory(forkMount).
+				AsGit().
+				Ref(worktreeHead).
+				Tree(dagger.GitRefTreeOpts{DiscardGitDir: true}).
+				Sync(ctx)
+			return err2
+		} else {
+			// Without alternates, use simple directory mount
+			var err error
+			baseSourceDir, err = dag.
+				Host().
+				Directory(r.forkRepoPath, dagger.HostDirectoryOpts{NoCache: true}). // bust cache for each Create call
+				AsGit().
+				Ref(worktreeHead).
+				Tree(dagger.GitRefTreeOpts{DiscardGitDir: true}).
+				Sync(ctx) // don't bust cache when loading from state
+			return err
+		}
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed loading initial source directory: %w", err)
